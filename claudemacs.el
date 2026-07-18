@@ -1314,6 +1314,11 @@ to history so they can be recalled with M-p next time."
   (let ((map (copy-keymap minibuffer-local-map)))
     (define-key map (kbd "S-<return>") #'newline)
     (define-key map (kbd "S-RET") #'newline)
+    ;; Hand off the in-progress text to a dedicated compose buffer.
+    (define-key map (kbd "C-c C-e")
+      (lambda ()
+        (interactive)
+        (throw 'claudemacs--compose-handoff (cons 'handoff (minibuffer-contents)))))
     (define-key map (kbd "C-g")
       (lambda ()
         (interactive)
@@ -1372,6 +1377,10 @@ content from that line is actually selected."
 ;;;; Action Processing System
 ;;;;
 
+(defvar claudemacs--compose-send-to-all nil
+  "Dynamically bound to the send-to-all flag while an action function runs.
+Read by action functions so a minibuffer-to-buffer handoff can preserve it.")
+
 (defun claudemacs--send-action-to-sessions (action-function send-to-all)
   "Call ACTION-FUNCTION to get message, then send to session(s).
 ACTION-FUNCTION should return a plist with keys:
@@ -1382,33 +1391,36 @@ ACTION-FUNCTION should return a plist with keys:
 
 If SEND-TO-ALL is non-nil, send to all active sessions in current workspace.
 Otherwise, send to current/active session only."
-  (let* ((action-result (funcall action-function))
+  (let* ((action-result (let ((claudemacs--compose-send-to-all send-to-all))
+                          (funcall action-function)))
          (message-text (plist-get action-result :message))
          (no-return (plist-get action-result :no-return))
          (no-switch (plist-get action-result :no-switch))
          (user-message (plist-get action-result :user-message)))
 
-    (if send-to-all
-        ;; Send to all sessions in current workspace
-        (let ((sessions (claudemacs--list-sessions-for-workspace)))
-          (if (null sessions)
-              (error "No active Claudemacs sessions found in current workspace")
-            (dolist (session-info sessions)
-              (let* ((session-buffer (plist-get session-info :buffer))
-                     (session-tool (plist-get session-info :tool))
-                     ;; Copy to avoid potential destructive mutations by terminal input handlers.
-                     (session-message (copy-sequence message-text)))
-                (claudemacs--send-to-buffer session-buffer session-message no-return session-tool)
-                ;; Small delay to ensure eat terminal processes the input
-                (sit-for 0.05)))
-            (message "%s (sent to %d session%s in current workspace)"
-                    user-message
-                    (length sessions)
-                    (if (= (length sessions) 1) "" "s"))))
+    ;; A compose handoff aborts the send; the compose buffer has taken over.
+    (unless (plist-get action-result :defer)
+      (if send-to-all
+          ;; Send to all sessions in current workspace
+          (let ((sessions (claudemacs--list-sessions-for-workspace)))
+            (if (null sessions)
+                (error "No active Claudemacs sessions found in current workspace")
+              (dolist (session-info sessions)
+                (let* ((session-buffer (plist-get session-info :buffer))
+                       (session-tool (plist-get session-info :tool))
+                       ;; Copy to avoid potential destructive mutations by terminal input handlers.
+                       (session-message (copy-sequence message-text)))
+                  (claudemacs--send-to-buffer session-buffer session-message no-return session-tool)
+                  ;; Small delay to ensure eat terminal processes the input
+                  (sit-for 0.05)))
+              (message "%s (sent to %d session%s in current workspace)"
+                       user-message
+                       (length sessions)
+                       (if (= (length sessions) 1) "" "s"))))
 
-      ;; Send to active session only
-      (claudemacs--send-message-to-claude message-text no-return no-switch)
-      (message "%s" user-message))))
+        ;; Send to active session only
+        (claudemacs--send-message-to-claude message-text no-return no-switch)
+        (message "%s" user-message)))))
 
 (defun claudemacs--fix-error-at-point-action ()
   "Generate fix error action message. Returns plist for action processor."
@@ -1452,14 +1464,23 @@ With prefix argument (C-u), send to all active sessions."
                        (claudemacs--region-end-line)
                      (line-number-at-pos)))
          (context-text (claudemacs--format-context-line-range path start-line end-line))
-         (request (claudemacs--read-multiline-string (claudemacs--build-prompt "request (with context)")))
-         (message-text (concat context-text request)))
-    (when (string-empty-p (string-trim request))
-      (error "Request cannot be empty"))
-    (list :message message-text
-          :no-return nil
-          :no-switch nil
-          :user-message (format "Sent request to %s with context" (claudemacs--get-current-tool-name)))))
+         (request (catch 'claudemacs--compose-handoff
+                    (claudemacs--read-multiline-string
+                     (claudemacs--build-prompt "request (with context)")))))
+    (if (and (consp request) (eq (car request) 'handoff))
+        ;; Minibuffer handoff: defer to a compose buffer instead of sending.
+        (progn
+          (claudemacs--open-compose-buffer context-text
+                                           claudemacs--compose-send-to-all
+                                           (cdr request))
+          '(:defer t))
+      (progn
+        (when (string-empty-p (string-trim request))
+          (error "Request cannot be empty"))
+        (list :message (concat context-text request)
+              :no-return nil
+              :no-switch nil
+              :user-message (format "Sent request to %s with context" (claudemacs--get-current-tool-name)))))))
 
 ;;;###autoload
 (defun claudemacs-execute-request (&optional send-to-all)
@@ -1473,13 +1494,21 @@ With prefix argument (C-u), send to all active sessions."
 (defun claudemacs--ask-without-context-action ()
   "Generate ask without context action message. Returns plist for action processor."
   (claudemacs--validate-process)
-  (let ((request (claudemacs--read-multiline-string (claudemacs--build-prompt "question (without context)"))))
-    (when (string-empty-p (string-trim request))
-      (error "Request cannot be empty"))
-    (list :message request
-          :no-return nil
-          :no-switch nil
-          :user-message (format "Sent question to %s" (claudemacs--get-current-tool-name)))))
+  (let ((request (catch 'claudemacs--compose-handoff
+                   (claudemacs--read-multiline-string
+                    (claudemacs--build-prompt "question (without context)")))))
+    (if (and (consp request) (eq (car request) 'handoff))
+        ;; Minibuffer handoff: defer to a compose buffer instead of sending.
+        (progn
+          (claudemacs--open-compose-buffer "" claudemacs--compose-send-to-all (cdr request))
+          '(:defer t))
+      (progn
+        (when (string-empty-p (string-trim request))
+          (error "Request cannot be empty"))
+        (list :message request
+              :no-return nil
+              :no-switch nil
+              :user-message (format "Sent question to %s" (claudemacs--get-current-tool-name)))))))
 
 ;;;###autoload
 (defun claudemacs-ask-without-context (&optional send-to-all)
@@ -1489,6 +1518,116 @@ file location or context information.
 With prefix argument (C-u), send to all active sessions."
   (interactive "P")
   (claudemacs--send-action-to-sessions #'claudemacs--ask-without-context-action send-to-all))
+
+;;; Compose-in-buffer ("c" action)
+
+(defvar-local claudemacs-compose--context-text ""
+  "Pre-computed file context prepended to the message when sending.")
+
+(defvar-local claudemacs-compose--send-to-all nil
+  "Non-nil when the composed message should go to all sessions.")
+
+(defvar-local claudemacs-compose--window-config nil
+  "Window configuration to restore when the compose buffer is dismissed.")
+
+(defvar claudemacs-compose-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "C-c C-c") #'claudemacs-compose-send)
+    (define-key map (kbd "C-c C-k") #'claudemacs-compose-cancel)
+    map)
+  "Keymap for `claudemacs-compose-mode'.")
+
+(define-derived-mode claudemacs-compose-mode text-mode "Claudemacs-Compose"
+  "Major mode for composing a Claudemacs message in a dedicated buffer.
+Send with \\[claudemacs-compose-send], cancel with \\[claudemacs-compose-cancel].")
+
+(defun claudemacs-compose--header-line ()
+  "Return the header-line string for the current compose buffer."
+  (let ((ctx (string-trim claudemacs-compose--context-text)))
+    (concat "Compose"
+            (if claudemacs-compose--send-to-all " → all sessions" "")
+            (if (string-empty-p ctx)
+                ""
+              (format " | context: %s"
+                      (if (string-prefix-p "File context: " ctx)
+                          (substring ctx (length "File context: "))
+                        ctx)))
+            " | C-c C-c send · C-c C-k cancel")))
+
+(defun claudemacs--open-compose-buffer (context-text send-to-all &optional prefill)
+  "Open a fresh compose buffer for a Claudemacs message.
+CONTEXT-TEXT is prepended to the body at send time.  SEND-TO-ALL, when
+non-nil, sends to every session in the workspace.  PREFILL, if given, is
+inserted as the initial body.  A new buffer is always created so an
+in-progress draft is never clobbered.  Returns the buffer."
+  (let ((window-config (current-window-configuration))
+        (buffer (generate-new-buffer "*claudemacs: compose*")))
+    (with-current-buffer buffer
+      (claudemacs-compose-mode)
+      (setq claudemacs-compose--context-text (or context-text "")
+            claudemacs-compose--send-to-all send-to-all
+            claudemacs-compose--window-config window-config)
+      (when prefill (insert prefill))
+      (setq header-line-format (claudemacs-compose--header-line)))
+    (pop-to-buffer buffer)
+    buffer))
+
+(defun claudemacs-compose-send ()
+  "Send the composed message to the active session(s) and close the buffer.
+The stored file context is prepended to the body.  Signals an error if the
+body is empty, leaving the buffer open so the text is not lost."
+  (interactive)
+  (let ((context claudemacs-compose--context-text)
+        (send-to-all claudemacs-compose--send-to-all)
+        (window-config claudemacs-compose--window-config)
+        (body (string-trim (buffer-string))))
+    (when (string-empty-p body)
+      (user-error "Message cannot be empty"))
+    (let ((message-text (concat context body)))
+      ;; Dismiss the compose buffer before sending so validation and the
+      ;; session switch happen in the original context.
+      (kill-buffer (current-buffer))
+      (when window-config (set-window-configuration window-config))
+      (claudemacs--send-action-to-sessions
+       (lambda ()
+         (list :message message-text
+               :no-return nil
+               :no-switch nil
+               :user-message (format "Sent request to %s"
+                                     (claudemacs--get-current-tool-name))))
+       send-to-all))))
+
+(defun claudemacs-compose-cancel ()
+  "Discard the compose buffer without sending anything."
+  (interactive)
+  (let ((window-config claudemacs-compose--window-config))
+    (kill-buffer (current-buffer))
+    (when window-config (set-window-configuration window-config))))
+
+;;;###autoload
+(defun claudemacs-edit-message-in-buffer (&optional send-to-all)
+  "Compose a Claudemacs message in a dedicated buffer with full Emacs editing.
+When the current buffer visits a project file, file context is computed the
+same way `claudemacs-execute-request' does (region line range, else current
+line).  In a non-file buffer it opens with no context, doubling as a general
+\"ask in a buffer\".  With prefix argument (C-u), send to all active sessions."
+  (interactive "P")
+  (let ((context-text
+         (if buffer-file-name
+             (let* ((context (claudemacs--get-file-context))
+                    (path (if (plist-get context :outside-cwd)
+                              (plist-get context :absolute-path)
+                            (plist-get context :relative-path)))
+                    (has-region (use-region-p))
+                    (start-line (if has-region
+                                    (line-number-at-pos (region-beginning))
+                                  (line-number-at-pos)))
+                    (end-line (if has-region
+                                  (claudemacs--region-end-line)
+                                (line-number-at-pos))))
+               (claudemacs--format-context-line-range path start-line end-line))
+           "")))
+    (claudemacs--open-compose-buffer context-text send-to-all)))
 
 (defun claudemacs--add-file-reference-action ()
   "Generate add file reference action message. Returns plist for action processor."
@@ -1833,7 +1972,8 @@ Returns a list of parsed transient suffix objects."
     ("i" "Implement Comment" claudemacs-implement-comment)
     ("f" "Add File Reference" claudemacs-add-file-reference)
     ("F" "Add Current File" claudemacs-add-current-file-reference)
-    ("a" "Add Context" claudemacs-add-context)]
+    ("a" "Add Context" claudemacs-add-context)
+    ("c" "Compose in Buffer" claudemacs-edit-message-in-buffer)]
    ["Quick Responses"
      ("y" "Send Yes (RET)" claudemacs-send-yes)
      ("n" "Send No (ESC)" claudemacs-send-no)]]
