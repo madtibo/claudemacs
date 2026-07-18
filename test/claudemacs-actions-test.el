@@ -900,5 +900,156 @@ This tests our function actually works with error detection!"
       (when (file-exists-p temp-dir)
         (delete-directory temp-dir t)))))
 
+;;; Unit Tests for compose-in-buffer ("c" action)
+
+(ert-deftest claudemacs-test-compose-edit-message-function-exists ()
+  "Test that claudemacs-edit-message-in-buffer exists and is a command."
+  :tags '(:unit :compose)
+  (should (fboundp 'claudemacs-edit-message-in-buffer))
+  (should (commandp 'claudemacs-edit-message-in-buffer)))
+
+(ert-deftest claudemacs-test-compose-mode-keybindings ()
+  "Test that claudemacs-compose-mode binds C-c C-c and C-c C-k."
+  :tags '(:unit :compose)
+  (should (fboundp 'claudemacs-compose-mode))
+  (should (eq (lookup-key claudemacs-compose-mode-map (kbd "C-c C-c"))
+             'claudemacs-compose-send))
+  (should (eq (lookup-key claudemacs-compose-mode-map (kbd "C-c C-k"))
+             'claudemacs-compose-cancel)))
+
+(ert-deftest claudemacs-test-compose-open-buffer-creates-fresh ()
+  "Test that claudemacs--open-compose-buffer creates a fresh mode buffer.
+It stores buffer-locals, inserts prefill, and never clobbers a draft."
+  :tags '(:unit :compose)
+  (let ((b1 (claudemacs--open-compose-buffer "File context: a.el:1\n" nil "prefill"))
+        (b2 nil))
+    (unwind-protect
+        (progn
+          (should (bufferp b1))
+          (with-current-buffer b1
+            (should (eq major-mode 'claudemacs-compose-mode))
+            (should (string= claudemacs-compose--context-text "File context: a.el:1\n"))
+            (should (null claudemacs-compose--send-to-all))
+            (should (string-match-p "prefill" (buffer-string))))
+          ;; Second call must not clobber the first buffer.
+          (setq b2 (claudemacs--open-compose-buffer "" t "second"))
+          (should-not (eq b1 b2))
+          (with-current-buffer b2
+            (should (eq claudemacs-compose--send-to-all t))))
+      (when (buffer-live-p b1) (kill-buffer b1))
+      (when (buffer-live-p b2) (kill-buffer b2)))))
+
+(ert-deftest claudemacs-test-compose-edit-message-no-context-nonfile ()
+  "Test that edit-message opens with no context in a non-file buffer."
+  :tags '(:unit :compose)
+  (let ((captured nil))
+    (cl-letf (((symbol-function 'claudemacs--open-compose-buffer)
+               (lambda (ctx s2a &optional pre)
+                 (setq captured (list ctx s2a pre))
+                 nil)))
+      (with-temp-buffer  ; buffer-file-name is nil here
+        (claudemacs-edit-message-in-buffer)))
+    (should (string= (nth 0 captured) ""))))
+
+(ert-deftest claudemacs-test-compose-edit-message-computes-context-file ()
+  "Test that edit-message computes file context in a file-visiting buffer."
+  :tags '(:unit :compose)
+  (let ((captured nil))
+    (cl-letf (((symbol-function 'claudemacs--get-file-context)
+               (lambda () '(:relative-path "src/x.el")))
+              ((symbol-function 'use-region-p) (lambda () nil))
+              ((symbol-function 'line-number-at-pos) (lambda (&optional p) 7))
+              ((symbol-function 'claudemacs--format-context-line-range)
+               (lambda (path s e) "File context: src/x.el:7\n"))
+              ((symbol-function 'claudemacs--open-compose-buffer)
+               (lambda (ctx s2a &optional pre) (setq captured (list ctx s2a pre)) nil)))
+      (with-temp-buffer
+        (setq buffer-file-name "/tmp/src/x.el")
+        (claudemacs-edit-message-in-buffer)))
+    (should (string= (nth 0 captured) "File context: src/x.el:7\n"))))
+
+(ert-deftest claudemacs-test-compose-send-assembles-context-and-body ()
+  "Test that compose-send prepends context, sends, and kills the buffer."
+  :tags '(:unit :compose)
+  (let ((sent nil)
+        (buf (claudemacs--open-compose-buffer "File context: a.el:1\n" nil "")))
+    (unwind-protect
+        (cl-letf (((symbol-function 'claudemacs--validate-process) (lambda () t))
+                  ((symbol-function 'claudemacs--send-message-to-claude)
+                   (lambda (msg &optional nr ns) (setq sent msg)))
+                  ((symbol-function 'claudemacs--get-current-tool-name)
+                   (lambda () "claude")))
+          (with-current-buffer buf
+            (goto-char (point-max))
+            (insert "please refactor"))
+          (with-current-buffer buf
+            (claudemacs-compose-send))
+          (should (string= sent "File context: a.el:1\nplease refactor"))
+          (should-not (buffer-live-p buf)))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
+(ert-deftest claudemacs-test-compose-send-empty-body-errors ()
+  "Test that compose-send rejects an empty body and keeps the buffer open."
+  :tags '(:unit :compose)
+  (let ((buf (claudemacs--open-compose-buffer "" nil "")))
+    (unwind-protect
+        (with-current-buffer buf
+          (should-error (claudemacs-compose-send) :type 'user-error)
+          (should (buffer-live-p buf)))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
+(ert-deftest claudemacs-test-compose-cancel-no-send ()
+  "Test that compose-cancel kills the buffer and sends nothing."
+  :tags '(:unit :compose)
+  (let ((sent nil)
+        (buf (claudemacs--open-compose-buffer "ctx\n" nil "some text")))
+    (unwind-protect
+        (cl-letf (((symbol-function 'claudemacs--send-message-to-claude)
+                   (lambda (&rest _) (setq sent t))))
+          (with-current-buffer buf
+            (claudemacs-compose-cancel))
+          (should-not sent)
+          (should-not (buffer-live-p buf)))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
+(ert-deftest claudemacs-test-compose-handoff-defers-and-opens ()
+  "Test that a minibuffer handoff aborts the send and opens a compose buffer.
+The action returns a :defer result and passes context + partial text along."
+  :tags '(:unit :compose)
+  (let ((opened nil))
+    (cl-letf (((symbol-function 'claudemacs--validate-file-and-session) (lambda () t))
+              ((symbol-function 'claudemacs--get-file-context)
+               (lambda () '(:relative-path "x.el")))
+              ((symbol-function 'use-region-p) (lambda () nil))
+              ((symbol-function 'line-number-at-pos) (lambda (&optional p) 3))
+              ((symbol-function 'claudemacs--format-context-line-range)
+               (lambda (p s e) "File context: x.el:3\n"))
+              ((symbol-function 'claudemacs--build-prompt) (lambda (s) s))
+              ((symbol-function 'claudemacs--read-multiline-string)
+               (lambda (_prompt)
+                 (throw 'claudemacs--compose-handoff (cons 'handoff "partial"))))
+              ((symbol-function 'claudemacs--open-compose-buffer)
+               (lambda (ctx s2a &optional pre) (setq opened (list ctx s2a pre)) nil)))
+      (let ((result (claudemacs--execute-request-action)))
+        (should (plist-get result :defer))
+        (should (string= (nth 0 opened) "File context: x.el:3\n"))
+        (should (string= (nth 2 opened) "partial"))))))
+
+(ert-deftest claudemacs-test-send-action-respects-defer ()
+  "Test that a :defer action result sends nothing."
+  :tags '(:unit :compose)
+  (let ((sent nil))
+    (cl-letf (((symbol-function 'claudemacs--send-message-to-claude)
+               (lambda (&rest _) (setq sent t))))
+      (claudemacs--send-action-to-sessions (lambda () '(:defer t)) nil)
+      (should-not sent))))
+
+(ert-deftest claudemacs-test-transient-menu-has-c-key ()
+  "Test that transient menu includes 'c' key for compose in buffer."
+  :tags '(:integration :compose)
+  (let ((layout-str (format "%S" (get 'claudemacs-transient-menu 'transient--layout))))
+    (should (string-match-p "\"c\"" layout-str))
+    (should (string-match-p "claudemacs-edit-message-in-buffer" layout-str))))
+
 (provide 'claudemacs-actions-test)
 ;;; claudemacs-actions-test.el ends here
